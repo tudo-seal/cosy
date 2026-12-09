@@ -28,6 +28,11 @@ classifiers = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+# The array rows of cosy.search.vector_cost_tables ("arrays", "floats", "long-floats").
+# The table's exact rows in pure Python ("packed", "tuples") run without them.
+arrays = ["numpy"]
+
 
 [project.urls]
 Documentation = "https://tudo-seal.github.io/cosy/"

@@ -45,5 +45,6 @@ check = "mypy --install-types --non-interactive {args:src/cosy tests}"
 [envs.hatch-test]
 extra-dependencies = [
   "pytest-benchmark",
-  "pytest-cov"
+  "pytest-cov",
+  "numpy"
 ]
