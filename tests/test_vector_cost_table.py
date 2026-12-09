@@ -542,6 +542,15 @@ def check_products_and_sums(seed, backend):
         rows.exact,
         "product",
     )
+    beyond = rows.finished(
+        rows.product(held_left, held_right, tuple(cap + 3 for cap in caps))
+    )
+    assert_rows_equal(
+        dict(rows.items(beyond)),
+        product_by_definition(left, right, caps),
+        rows.exact,
+        "a room past the caps",
+    )
     room = tuple(rng.randint(0, cap) for cap in caps)
     tighter = rows.finished(rows.product(held_left, held_right, room))
     assert_rows_equal(
@@ -1018,11 +1027,15 @@ def test_a_clause_written_twice_is_counted_twice(backend):
     }
     clause = ((1, 1), ("B", "C"), None)
     once = dict(
-        rows.items(_acyclic_row(rows, [clause], held, lambda tail: held[tail[0]], caps))
+        rows.items(
+            _acyclic_row(rows, [clause], held, lambda tail, _room: held[tail[0]], caps)
+        )
     )
     twice = dict(
         rows.items(
-            _acyclic_row(rows, [clause, clause], held, lambda tail: held[tail[0]], caps)
+            _acyclic_row(
+                rows, [clause, clause], held, lambda tail, _room: held[tail[0]], caps
+            )
         )
     )
     assert once == pytest.approx({(3, 2): 10, (4, 1): 14, (2, 4): 15, (3, 3): 21})
@@ -1263,3 +1276,220 @@ def test_in_a_chain_a_row_cut_to_its_room_loses_what_no_term_can_use_and_keeps_w
     assert [term for _key, term in everything] == [term for _key, term in again]
     cut_rests = sum(len(free.row(rest)) - len(tight.row(rest)) for rest in RESTS[1:])
     assert cut_rests >= 3, "the rests of the chain must lose vectors too"
+
+
+def priced_by_name(costs, arity):
+    """Build the algebra over tuples that charges each combinator the vector under its name.
+
+    Args:
+        costs (dict): The combinators' cost vectors, by function name.
+        arity (int): The number of coordinates.
+
+    Returns:
+        AdditiveCostAlgebra: The algebra.
+    """
+    return AdditiveCostAlgebra(
+        ComponentwiseTuples(arity), lambda symbol: costs[symbol.__name__]
+    )
+
+
+def doubling_tower(levels):
+    """Build sorts ``T0 -> a | b | c`` and ``Tk -> pair_k(T(k-1), T(k-1))``, so that ``Tk`` holds ``3 ** (2 ** k)`` terms.
+
+    Args:
+        levels (int): The highest ``k``.
+
+    Returns:
+        tuple: The sorts, the specifications, and the cost of every combinator as zero in three coordinates.
+    """
+    sorts = [Constructor(f"Tower{level}") for level in range(levels + 1)]
+    specs, names = {}, []
+    for name in ("tower_a", "tower_b", "tower_c"):
+        specs[_symbol(name, 0)] = SpecificationBuilder().suffix(sorts[0])
+        names.append(name)
+    for level in range(1, levels + 1):
+        specs[_symbol(f"tower_pair{level}", 2)] = (
+            SpecificationBuilder()
+            .argument("left", sorts[level - 1])
+            .argument("right", sorts[level - 1])
+            .suffix(sorts[level])
+        )
+        names.append(f"tower_pair{level}")
+    return sorts, specs, names
+
+
+@pytest.mark.skipif(not HAS_NUMPY, reason="the array rows need numpy")
+def test_the_long_floats_hold_and_draw_from_a_count_past_the_64_bit_range():
+    """A count of ``3 ** 1024``: refused by the 64-bit rows, and held, weighed and drawn from by the long ones.
+
+    Two clauses of the start at two vectors, one rooting ``3 ** 1024`` terms and one five: under the flat
+    distribution each vector is drawn half the time, however many terms it holds.
+    """
+    if vector_module.np.finfo(vector_module.np.longdouble).maxexp < 2000:
+        pytest.skip("the platform's long double reaches no further than its double")
+    sorts, specs, names = doubling_tower(10)
+    start, few = Constructor("TowerStart"), Constructor("TowerFew")
+    costs = dict.fromkeys(names, (0, 0))
+    for index in range(5):
+        specs[_symbol(f"few{index}", 0)] = SpecificationBuilder().suffix(few)
+        costs[f"few{index}"] = (0, 0)
+    specs[_symbol("tower_left", 1)] = (
+        SpecificationBuilder().argument("inner", sorts[10]).suffix(start)
+    )
+    specs[_symbol("tower_right", 1)] = (
+        SpecificationBuilder().argument("inner", few).suffix(start)
+    )
+    costs.update({"tower_left": (1, 0), "tower_right": (0, 1)})
+    space = Synthesizer(specs).construct_solution_space(start)
+    algebra = priced_by_name(costs, 2)
+    with pytest.raises(OverflowError, match="passed the range"):
+        vector_cost_table(space, algebra, (1, 1), backend="floats")
+    exact = vector_cost_table(space, algebra, (1, 1), backend="packed")
+    assert exact.row(start) == {(1, 0): 3**1024, (0, 1): 5}
+    long = weighted_vector_cost_table(
+        generator_query(space, start),
+        algebra,
+        lambda _v: 1.0,
+        (1, 1),
+        backend="long-floats",
+    )
+    held = long.table.row(start)
+    assert set(held) == {(1, 0), (0, 1)}
+    assert float(vector_module.np.log(held[(1, 0)])) == pytest.approx(
+        1024 * math.log(3), rel=1e-12
+    )
+    assert float(
+        vector_module.np.log(long.table.of(sorts[10], (0, 0)))
+    ) == pytest.approx(1024 * math.log(3), rel=1e-12)
+    assert long.unit_weights[(0, 1)] == pytest.approx(0.1)
+    assert long.log_unit_weights[(1, 0)] == pytest.approx(
+        math.log(0.5) - 1024 * math.log(3), rel=1e-12
+    )
+    rng = random.Random(3)
+    sampled = [long.sample(rng).root.__name__ == "tower_left" for _ in range(60)]
+    assert 15 < sum(sampled) < 45, sum(sampled)
+    streamed = [
+        next(long.stream(random.Random(seed))).root.__name__ == "tower_left"
+        for seed in range(40)
+    ]
+    assert 8 < sum(streamed) < 32, sum(streamed)
+
+
+@pytest.mark.parametrize("backend", EVERY_BACKEND)
+def test_on_a_cycle_too_a_row_cut_for_a_start_holds_true_counts_and_nothing_else(
+    backend,
+):
+    """A non-terminal on a cycle, read by the start beside a part that costs something: its row is cut, and what stays is true.
+
+    Args:
+        backend (str): How the rows are held.
+    """
+    top, looping, inner, part = (
+        Constructor(name) for name in ("CutTop", "CutLoop", "CutInner", "CutPart")
+    )
+    specs = {
+        _symbol("cut_f", 2): SpecificationBuilder()
+        .argument("a", looping)
+        .argument("p", part)
+        .suffix(top),
+        _symbol("cut_g0", 1): SpecificationBuilder()
+        .argument("a", looping)
+        .suffix(looping),
+        _symbol("cut_g1", 1): SpecificationBuilder()
+        .argument("a", looping)
+        .suffix(looping),
+        _symbol("cut_h", 1): SpecificationBuilder()
+        .argument("q", inner)
+        .suffix(looping),
+        _symbol("cut_q1", 0): SpecificationBuilder().suffix(inner),
+        _symbol("cut_q2", 0): SpecificationBuilder().suffix(inner),
+        _symbol("cut_p", 0): SpecificationBuilder().suffix(part),
+    }
+    costs = {
+        "cut_f": (0, 1),
+        "cut_g0": (0, 1),
+        "cut_g1": (1, 1),
+        "cut_h": (0, 1),
+        "cut_q1": (1, 1),
+        "cut_q2": (4, 1),
+        "cut_p": (2, 1),
+    }
+    space = Synthesizer(specs).construct_solution_space(top)
+    algebra = priced_by_name(costs, 2)
+    caps = (5, 8)
+    free = vector_cost_table(space, algebra, caps, backend=backend)
+    tight = vector_cost_table(space, algebra, caps, backend=backend, start=top)
+    assert_rows_equal(
+        free.row(looping),
+        cut_expansion_vectors(space, looping, algebra, caps),
+        free.exact,
+        "the full row",
+    )
+    cut = 0
+    for nonterminal in space.nonterminals():
+        full, kept = free.row(nonterminal), tight.row(nonterminal)
+        assert set(kept) <= set(full), nonterminal
+        assert all(kept[vector] == full[vector] for vector in kept), (
+            nonterminal,
+            kept,
+            full,
+        )
+        cut += len(full) - len(kept)
+    assert tight.row(top) == free.row(top)
+    assert len(tight.row(looping)) < len(free.row(looping)), (
+        "the row on the cycle must lose vectors"
+    )
+    assert cut >= 5
+    assert tight.of(looping, (5, 7)) == 0, "a vector no term of the start can use"
+
+
+@pytest.mark.parametrize("backend", EVERY_BACKEND)
+def test_a_tail_of_two_holes_is_multiplied_inside_the_room_its_clause_leaves(backend):
+    """A clause of three holes that passes a cap: its tail's product, far past the 64-bit range at the caps, is never needed.
+
+    Args:
+        backend (str): How the rows are held.
+    """
+    sorts, specs, names = doubling_tower(9)
+    head, first, second, third = (
+        Constructor(name) for name in ("TailHead", "TailB", "TailC", "TailD")
+    )
+    costs = dict.fromkeys(names, (0, 0, 0))
+    specs[_symbol("tail_f", 3)] = (
+        SpecificationBuilder()
+        .argument("b", first)
+        .argument("c", second)
+        .argument("d", third)
+        .suffix(head)
+    )
+    specs[_symbol("tail_stop", 0)] = SpecificationBuilder().suffix(head)
+    specs[_symbol("tail_b", 0)] = SpecificationBuilder().suffix(first)
+    specs[_symbol("tail_c", 1)] = (
+        SpecificationBuilder().argument("t", sorts[9]).suffix(second)
+    )
+    specs[_symbol("tail_d", 1)] = (
+        SpecificationBuilder().argument("t", sorts[9]).suffix(third)
+    )
+    costs.update(
+        {
+            "tail_f": (0, 0, 1),
+            "tail_stop": (0, 0, 1),
+            "tail_b": (1, 0, 0),
+            "tail_c": (3, 0, 0),
+            "tail_d": (0, 3, 0),
+        }
+    )
+    space = Synthesizer(specs).construct_solution_space(head)
+    algebra = priced_by_name(costs, 3)
+    table = vector_cost_table(space, algebra, (3, 3, 1), backend=backend)
+    assert table.row(head) == pytest.approx({(0, 0, 1): 1})
+    assert float(math.log(table.of(second, (3, 0, 0)))) == pytest.approx(
+        512 * math.log(3), rel=1e-12
+    )
+
+
+def test_a_box_too_large_for_the_packed_rows_is_refused_by_name():
+    """The packed rows keep a byte per code of the box, and say so where the box is past that."""
+    with pytest.raises(ValueError, match="a byte per code"):
+        _PackedRows((30, 12, 10**9))
+    assert _PackedRows((30, 12, 1200)).cap_code == 30 * 25 * 2401 + 12 * 2401 + 1200

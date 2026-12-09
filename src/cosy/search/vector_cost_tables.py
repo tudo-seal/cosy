@@ -121,6 +121,10 @@ Vector = tuple[int, ...]
 #: The ways to hold a row, by name.
 BACKENDS = ("tuples", "packed", "arrays", "floats", "long-floats")
 
+#: The codes a box may span under the packed rows, which keep a byte per code to tell the vectors of the box from
+#: the sums that left it.
+PACKED_CODES_AT_MOST = 2**31
+
 #: A level is filled by the workers only where its products multiply at least this many pairs of cells (or entries)
 #: together; below it the forks cost more than they save, and the level is filled in this process. Rough: a
 #: linear-algebra library multiplies about this many pairs in a few seconds.
@@ -354,7 +358,11 @@ class _TupleRows:
         Returns:
             dict: The product.
         """
-        caps = self.caps if room is None else room
+        caps = (
+            self.caps
+            if room is None
+            else tuple(min(a, c) for a, c in zip(room, self.caps, strict=True))
+        )
         if len(left) > len(right):
             left, right = right, left
         out: dict[Vector, int] = {}
@@ -379,6 +387,17 @@ class _TupleRows:
             dict[Vector, int]: The row inside them.
         """
         return {vector: count for vector, count in row.items() if _within(vector, caps)}
+
+    def least(self, row: Mapping[Vector, int]) -> Vector | None:
+        """Return, per coordinate, the least value a row's vectors take.
+
+        Args:
+            row (Mapping[Vector, int]): The row.
+
+        Returns:
+            Vector | None: The coordinatewise least; None for a row without an entry.
+        """
+        return tuple(map(min, zip(*row, strict=True))) if row else None
 
     def finished(self, row: dict[Vector, int]) -> dict[Vector, int]:
         """Return a built row in the form it is kept in.
@@ -550,6 +569,12 @@ class _PackedRows:
             places[position] = places[position + 1] * (2 * caps[position + 1] + 1)
         self.places = tuple(places)
         self.cap_code = self.encode(caps)
+        if self.cap_code >= PACKED_CODES_AT_MOST:
+            msg = (
+                f"the caps {caps} span {self.cap_code + 1} codes, and the packed rows keep a byte per code; the array "
+                f'rows and the rows "tuples" hold only the vectors a row realizes'
+            )
+            raise ValueError(msg)
         self.mask = bytearray(self.cap_code + 1)
         for vector in itertools.product(*(range(cap + 1) for cap in caps)):
             self.mask[self.encode(vector)] = 1
@@ -664,6 +689,19 @@ class _PackedRows:
             for code, count in row.items()
             if _within(self.decode(code), caps)
         }
+
+    def least(self, row: Mapping[int, int]) -> Vector | None:
+        """Return, per coordinate, the least value a row's vectors take.
+
+        Args:
+            row (Mapping[int, int]): The row.
+
+        Returns:
+            Vector | None: The coordinatewise least; None for a row without an entry.
+        """
+        return (
+            tuple(map(min, zip(*map(self.decode, row), strict=True))) if row else None
+        )
 
     def finished(self, row: dict[int, int]) -> dict[int, int]:
         """Return a built row in the form it is kept in.
@@ -1087,6 +1125,17 @@ class _ArrayRows:
             return row
         return low, data[tuple(slice(0, size) for size in keep)].copy()
 
+    def least(self, row: Any) -> Vector | None:
+        """Return, per coordinate, the least value a row's vectors take: a lower bound, the row's lowest corner.
+
+        Args:
+            row (Any): The row.
+
+        Returns:
+            Vector | None: The lowest corner of the row's box; None for a row without an entry.
+        """
+        return None if row is None else row[0]
+
     def finished(self, row: Any) -> Any:
         """Return a built row trimmed to the bounding box of its entries, None where it has none.
 
@@ -1151,7 +1200,7 @@ class _ArrayRows:
                 tuple(
                     start + int(part) for start, part in zip(low, index, strict=True)
                 ),
-                count if self.exact else float(count),
+                float(count) if self.name == "floats" else count,
             )
 
     def from_items(self, items: Iterable[tuple[Vector, Any]]) -> Any:
@@ -1203,7 +1252,7 @@ class _ArrayRows:
         ):
             return 0
         count = data[index]
-        return count if self.exact else float(count)
+        return float(count) if self.name == "floats" else count
 
     def split(
         self, first: Any, rest: Any, total: Vector
@@ -1266,7 +1315,7 @@ class _ArrayRows:
             )
 
         flat = ways.reshape(-1)
-        return (list(flat) if self.exact else flat.astype(np.float64)), part
+        return (list(flat) if self.exact else flat), part
 
     def log_row(self, row: Any) -> Any:
         """Return a row as its lowest corner and the logarithms of its counts, ``-inf`` where it has none.
@@ -1400,12 +1449,20 @@ def _acyclic_row(
             tails[hole_types[1:]] = tails.get(hole_types[1:], 0) + 1
     for (cost, first), tails in grouped.items():
         room = tuple(cap - part for cap, part in zip(caps, cost, strict=True))
+        # What a tail of several holes may cost at most: the room less the least the first hole costs. A product
+        # of such a tail is multiplied out no further, so no count is computed that no term of the head uses.
+        least = rows.least(held[first])
+        if least is None:
+            continue
+        tail_room = tuple(part - low for part, low in zip(room, least, strict=True))
+        if min(tail_room) < 0:
+            continue
         if len(tails) == 1 and next(iter(tails.values())) == 1:
-            tail_sum = tuple_row(next(iter(tails)))
+            tail_sum = tuple_row(next(iter(tails)), tail_room)
         else:
             tail_sum = rows.empty()
             for tail, times in tails.items():
-                tail_sum = rows.add(tail_sum, tuple_row(tail), origin, times)
+                tail_sum = rows.add(tail_sum, tuple_row(tail, tail_room), origin, times)
         row = rows.add(row, rows.product(held[first], tail_sum, room), cost)
     return rows.finished(row)
 
@@ -1523,14 +1580,15 @@ def _fill_heads(indices: Sequence[int]) -> list[tuple[int, Any]]:
     rows, nonterminals, clauses, held, caps, rooms = _FILL  # type: ignore[misc]
     tuple_rows: dict[tuple[Any, ...], Any] = {}
 
-    def tuple_row(hole_types: tuple[Any, ...]) -> Any:
+    def tuple_row(hole_types: tuple[Any, ...], room: Vector) -> Any:
         if len(hole_types) == 1:
             return held[hole_types[0]]
-        if hole_types not in tuple_rows:
-            tuple_rows[hole_types] = rows.product(
-                held[hole_types[0]], tuple_row(hole_types[1:])
+        key = (hole_types, room)
+        if key not in tuple_rows:
+            tuple_rows[key] = rows.product(
+                held[hole_types[0]], tuple_row(hole_types[1:], room), room
             )
-        return tuple_rows[hole_types]
+        return tuple_rows[key]
 
     return [
         (
@@ -1696,12 +1754,25 @@ def _number(ways: Any) -> Any:
         Any: Their sum, a whole number where they are whole numbers.
     """
     if isinstance(ways, list):
-        return (
-            sum(ways)
-            if all(isinstance(count, int) for count in ways)
-            else math.fsum(ways)
-        )
-    return float(ways.sum())
+        if all(type(count) is int for count in ways):
+            return sum(ways)
+        if all(isinstance(count, float) for count in ways):
+            return math.fsum(ways)
+        ways = np.asarray(ways, dtype=np.longdouble)
+    return ways.sum()
+
+
+def _log(count: Any) -> float:
+    """Return the logarithm of a count, whichever way it is held.
+
+    Args:
+        count (Any): A whole number of any length, a float, or a numpy floating-point number, whose
+            logarithm fits a float even where the number itself does not.
+
+    Returns:
+        float: Its natural logarithm.
+    """
+    return math.log(count) if isinstance(count, (int, float)) else float(np.log(count))
 
 
 def _pick(ways: Any, rng: random.Random) -> int:
@@ -1717,13 +1788,13 @@ def _pick(ways: Any, rng: random.Random) -> int:
     Returns:
         int: The place drawn.
     """
-    if isinstance(ways, list) and all(isinstance(count, int) for count in ways):
+    if isinstance(ways, list) and all(type(count) is int for count in ways):
         point = rng.randrange(sum(ways))
         for place, count in enumerate(ways):
             point -= count
             if point < 0:
                 return place
-    if isinstance(ways, list):
+    if isinstance(ways, list) and all(isinstance(count, float) for count in ways):
         point = rng.random() * math.fsum(ways)
         running = 0.0
         last = 0
@@ -1734,6 +1805,9 @@ def _pick(ways: Any, rng: random.Random) -> int:
                 if point < running:
                     return place
         return last
+    if isinstance(ways, list):
+        # counts of the long floats, which no 64-bit float need hold
+        ways = np.asarray(ways, dtype=np.longdouble)
     running = np.cumsum(ways)
     place = int(np.searchsorted(running, rng.random() * running[-1], side="right"))
     if place >= len(ways) or ways[place] <= 0:
@@ -1985,24 +2059,26 @@ def vector_cost_table(
         for nonterminal in nonterminals
     }
     held: dict[NT, Any] = {}
-    tuple_rows: dict[tuple[NT, ...], Any] = {}
+    tuple_rows: dict[tuple[tuple[NT, ...], Vector], Any] = {}
 
-    def tuple_row(hole_types: tuple[NT, ...]) -> Any:
-        """Return the product of the finished rows of a tuple of holes, kept once computed.
+    def tuple_row(hole_types: tuple[NT, ...], room: Vector) -> Any:
+        """Return the product of the finished rows of a tuple of holes inside a room, kept once computed.
 
         Args:
             hole_types (tuple[NT, ...]): The non-terminals of the holes, at least one.
+            room (Vector): The box a product of several rows is cut at; one hole's row is handed back as it is.
 
         Returns:
-            Any: The product, inside the caps.
+            Any: The product.
         """
         if len(hole_types) == 1:
             return held[hole_types[0]]
-        if hole_types not in tuple_rows:
-            tuple_rows[hole_types] = rows.product(
-                held[hole_types[0]], tuple_row(hole_types[1:])
+        key = (hole_types, room)
+        if key not in tuple_rows:
+            tuple_rows[key] = rows.product(
+                held[hole_types[0]], tuple_row(hole_types[1:], room), room
             )
-        return tuple_rows[hole_types]
+        return tuple_rows[key]
 
     # A component's level: one more than the highest level a clause of it reads outside itself. The components
     # arrive children first, and no row of a level reads a row of its own level.
@@ -2081,7 +2157,13 @@ def vector_cost_table(
                             as_dicts[hole] = dict(rows.items(held[hole]))
             _cyclic_rows(component, clauses, as_dicts, caps, zero, scalar_clauses)
             for member in component:
-                held[member] = rows.finished(rows.from_items(as_dicts[member].items()))
+                row = rows.from_items(as_dicts[member].items())
+                if rooms is not None:
+                    # Filled to the caps from rows cut to their rooms, a member's row is right inside its own room
+                    # and too small beyond it: beyond it, it is cut like every other row.
+                    room = rooms[member]
+                    row = rows.empty() if room is None else rows.cut(row, room)
+                held[member] = rows.finished(row)
 
     # The rows are kept in the program's order of non-terminals, whatever order the levels filled them in.
     held = {nonterminal: held[nonterminal] for nonterminal in nonterminals}
@@ -2317,7 +2399,7 @@ class WeightedVectorCostTable(Generic[NT, T, G]):
 
         root_weight = log_sum_exp(
             [
-                math.log(count) + self.log_unit_weights[vector]
+                _log(count) + self.log_unit_weights[vector]
                 for vector, count in self.root_counts.items()
                 if vector in self.log_unit_weights
             ]
@@ -2409,9 +2491,7 @@ class WeightedVectorCostTable(Generic[NT, T, G]):
         if not drawn:
             drawn["vectors"] = sorted(self.root_counts)
             drawn["masses"] = [
-                math.exp(
-                    self.log_unit_weights[vector] + math.log(self.root_counts[vector])
-                )
+                math.exp(self.log_unit_weights[vector] + _log(self.root_counts[vector]))
                 for vector in drawn["vectors"]
             ]
         target = drawn["vectors"][_pick(drawn["masses"], rng)]
@@ -2593,7 +2673,7 @@ def _spread_over(
         probabilities[value] = probability
     log_total = math.log(math.fsum(probabilities.values()))
     log_unit_weights = {
-        value: math.log(probability) - log_total - math.log(counts[value])
+        value: math.log(probability) - log_total - _log(counts[value])
         for value, probability in probabilities.items()
     }
     return {
