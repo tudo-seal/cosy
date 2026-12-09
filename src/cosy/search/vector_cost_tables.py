@@ -52,7 +52,8 @@ cost at least, and so does every product.
 
 **A fill in several processes.** No row of an acyclic component reads a row of its own level, the level
 being one more than the highest level a clause of it reads, so the rows of one level are filled side by
-side (``workers``), in forked processes that read the finished rows without copying them.
+side (``workers``), in forked processes that read the finished rows without copying them. Forking has
+its price, and a level whose products are small is filled in this process (:data:`WORKERS_FROM_PAIRS`).
 
 **A component with a cycle** is filled vector by vector in a linear extension of the componentwise
 order (the lexicographic one), as the scalar table fills it value by value, in exact dictionaries
@@ -119,6 +120,11 @@ Vector = tuple[int, ...]
 
 #: The ways to hold a row, by name.
 BACKENDS = ("tuples", "packed", "arrays", "floats", "long-floats")
+
+#: A level is filled by the workers only where its products multiply at least this many pairs of cells (or entries)
+#: together; below it the forks cost more than they save, and the level is filled in this process. Rough: a
+#: linear-algebra library multiplies about this many pairs in a few seconds.
+WORKERS_FROM_PAIRS = 20_000_000_000
 
 #: From this many cells in the product of two operands' last coordinates on, floating-point array rows are multiplied
 #: row by row through a matrix product; below it, entry by entry. Both give the same sums of the same products.
@@ -1570,6 +1576,34 @@ def _row_in_its_room(
     )
 
 
+def _pairs_of(
+    rows: Any,
+    heads: Sequence[NT],
+    clauses: Mapping[NT, Sequence[_Clause]],
+    held: Mapping[NT, Any],
+) -> int:
+    """Return how many pairs of cells the products of some non-terminals' clauses multiply, at most.
+
+    Args:
+        rows (Any): The row arithmetic.
+        heads (Sequence[NT]): The non-terminals of one level.
+        clauses (Mapping[NT, Sequence[_Clause]]): Each non-terminal's clauses.
+        held (Mapping[NT, Any]): The finished rows.
+
+    Returns:
+        int: The cells of the first hole's row times the cells of the second's, summed over the clauses of two
+            holes or more.
+    """
+    pairs = 0
+    for head in heads:
+        for _cost, hole_types, _rule in clauses[head]:
+            if len(hole_types) > 1:
+                pairs += rows.cells(held[hole_types[0]]) * rows.cells(
+                    held[hole_types[1]]
+                )
+    return pairs
+
+
 def _one_thread() -> None:
     """Keep a forked worker's linear algebra to one thread: the workers are the parallelism."""
     try:
@@ -2003,7 +2037,11 @@ def vector_cost_table(
             for c in levels[level]
             if not (len(c) == 1 and c[0] not in successors[c[0]])
         ]
-        if workers > 1 and len(acyclic) > 1:
+        if (
+            workers > 1
+            and len(acyclic) > 1
+            and _pairs_of(rows, acyclic, clauses, held) >= WORKERS_FROM_PAIRS
+        ):
             _FILL = (rows, nonterminals, clauses, held, caps, rooms)
             share = max(1, len(acyclic) // (workers * 8))
             chunks = [

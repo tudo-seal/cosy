@@ -903,11 +903,12 @@ def test_a_sample_from_an_empty_box_is_refused():
 @pytest.mark.parametrize("workers", [2, 5])
 @pytest.mark.parametrize(("name", "build", "algebra", "caps", "at_least"), CASES)
 def test_a_fill_in_several_processes_gives_the_rows_of_one(
-    name, build, algebra, caps, at_least, workers, backend
+    monkeypatch, name, build, algebra, caps, at_least, workers, backend
 ):
     """The rows of one level filled side by side are the rows filled one after the other, to the last bit.
 
     Args:
+        monkeypatch (pytest.MonkeyPatch): Sends every level of several rows to the workers, however small.
         name (str): The case's name, for the test id.
         build (Callable): Builds the space.
         algebra (AdditiveCostAlgebra): The case's algebra beside the term size.
@@ -916,6 +917,7 @@ def test_a_fill_in_several_processes_gives_the_rows_of_one(
         workers (int): The processes.
         backend (str): How the rows are held.
     """
+    monkeypatch.setattr(vector_module, "WORKERS_FROM_PAIRS", 0)
     space = build()
     alone = vector_cost_table(space, algebra, caps, backend=backend)
     together = vector_cost_table(space, algebra, caps, backend=backend, workers=workers)
@@ -947,6 +949,12 @@ def test_several_processes_fill_a_level_of_several_rows(monkeypatch):
     here.clear()
     vector_cost_table(space, algebra, caps, workers=3)
     assert alone >= 3, name
+    assert len(here) == alone, (
+        "a level of small products is filled in this process, workers or not"
+    )
+    here.clear()
+    monkeypatch.setattr(vector_module, "WORKERS_FROM_PAIRS", 0)
+    vector_cost_table(space, algebra, caps, workers=3)
     assert len(here) < alone, (
         "with workers, the rows of a level of several are not computed in this process"
     )
@@ -1209,7 +1217,7 @@ def chain_of_pieces_space():
 @pytest.mark.parametrize("backend", EVERY_BACKEND)
 @pytest.mark.parametrize("workers", [1, 3])
 def test_in_a_chain_a_row_cut_to_its_room_loses_what_no_term_can_use_and_keeps_what_one_does(
-    backend, workers
+    monkeypatch, backend, workers
 ):
     """Four pieces under caps that three of them nearly fill: a piece's row loses its dear vectors, and none a term uses.
 
@@ -1217,9 +1225,11 @@ def test_in_a_chain_a_row_cut_to_its_room_loses_what_no_term_can_use_and_keeps_w
     stream of the table filled to the caps lists.
 
     Args:
+        monkeypatch (pytest.MonkeyPatch): Sends every level of several rows to the workers, however small.
         backend (str): How the rows are held.
         workers (int): The processes of the fill.
     """
+    monkeypatch.setattr(vector_module, "WORKERS_FROM_PAIRS", 0)
     space = chain_of_pieces_space()
     algebra = vector_of(by_name(PIECE_COSTS), UNIT)
     caps = (7, 12)
